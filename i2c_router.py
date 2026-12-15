@@ -24,8 +24,10 @@ def _parse_int_auto(s: str) -> int:
     return int(s.strip(), 0)
 
 
-def _patched_MCU_I2C_from_config(config, default_addr=None, default_speed=100000):
-    dev = _ORIG_MCU_I2C_FROM_CONFIG(config, default_addr, default_speed)
+def _patched_MCU_I2C_from_config(config, default_addr=None, default_speed=100000,
+                                 **kwargs):
+    # Pass through options newer Klipper versions add (e.g. async_write_only)
+    dev = _ORIG_MCU_I2C_FROM_CONFIG(config, default_addr, default_speed, **kwargs)
     printer = config.get_printer()
     router = printer.lookup_object("i2c_router", None)
     if router is None:
@@ -116,6 +118,14 @@ class I2CRouter:
         return None
 
     def _wrap(self, mux_name: str, ch: int, dev, why: str, section: str):
+        # Queued writes (sx1509, hd44780, uc1701) run on the MCU after the
+        # host has released the mux, so another device may have switched
+        # the channel by then.
+        if getattr(dev, "async_write_only", False):
+            raise self._printer.config_error(
+                f"i2c_router: '{section}' uses queued I2C writes and cannot be "
+                f"routed through a mux; connect it to the bus directly"
+            )
         mux = self._lookup_mux(mux_name)
         if self._debug:
             _LOG.info("i2c_router: routing '%s' via %s:%d (%s)", section, mux_name, ch, why)
