@@ -5,6 +5,8 @@
 # This module implements support for the AS5600 magnetic rotary sensor over I2C.
 # It can be accessed via regular polling.
 #
+# This file may be distributed under the terms of the GNU GPLv3 license.
+#
 # Configuration:
 #as5600 my_sensor]
 #i2c_mcu: mcu
