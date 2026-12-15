@@ -197,8 +197,6 @@ class I2CScanner:
         self.cmd_queue = self.mcu.alloc_command_queue()
         self._set_bus_cmd = None
         self._xfer_qcmd = None
-        self._write_cmd = None
-        self._read_qcmd = None
         self._sw_pulse_ticks = None
         self._sw_rate = None
 
@@ -277,20 +275,12 @@ class I2CScanner:
                 cq=self.cmd_queue
             )
 
-        # Safe transfer path
+        # Probing needs i2c_transfer, which reports a NACK as a status.
+        # Older firmware (i2c_write/i2c_read only) cannot report one.
         if self.mcu.try_lookup_command("i2c_transfer oid=%c write=%*s read_len=%u"):
             self._xfer_qcmd = self.mcu.lookup_query_command(
                 "i2c_transfer oid=%c write=%*s read_len=%u",
                 "i2c_response oid=%c i2c_bus_status=%c response=%*s",
-                oid=self.oid, cq=self.cmd_queue
-            )
-        else:
-            self._write_cmd = self.mcu.lookup_command(
-                "i2c_write oid=%c data=%*s", cq=self.cmd_queue
-            )
-            self._read_qcmd = self.mcu.lookup_query_command(
-                "i2c_read oid=%c reg=%*s read_len=%u",
-                "i2c_read_response oid=%c response=%*s",
                 oid=self.oid, cq=self.cmd_queue
             )
 
@@ -309,19 +299,10 @@ class I2CScanner:
     def _xfer(self, addr, write_bytes, read_len):
         self._set_addr(addr)
         try:
-            if self._xfer_qcmd is not None:
-                params = self._xfer_qcmd.send([self.oid, write_bytes, read_len], retry=False)
-                status = params.get("i2c_bus_status", "UNKNOWN")
-                resp = params.get("response", b"")
-                return (status == "SUCCESS"), status, resp
-
-            # Fallback
-            if read_len > 0:
-                params = self._read_qcmd.send([self.oid, write_bytes, read_len], retry=False)
-                resp = params.get("response", b"")
-                return True, "SUCCESS", resp
-            self._write_cmd.send([self.oid, write_bytes], retry=False)
-            return True, "SUCCESS", b""
+            params = self._xfer_qcmd.send([self.oid, write_bytes, read_len], retry=False)
+            status = params.get("i2c_bus_status", "UNKNOWN")
+            resp = params.get("response", b"")
+            return (status == "SUCCESS"), status, resp
         except Exception as e:
             # CommandError, Timeout, etc.
             return False, "ERROR:%s" % (type(e).__name__,), b""
@@ -505,8 +486,10 @@ class I2CScanner:
                 if chans is not None:
                     mux_channels = chans
 
-            if mux_enable and self._xfer_qcmd is None:
-                raise gcmd.error("MUX scanning requires MCU command i2c_transfer.")
+            if self._xfer_qcmd is None:
+                raise gcmd.error("SCAN_IIC requires MCU firmware with the i2c_transfer"
+                                 " command; update the firmware on '%s'"
+                                 % (self.mcu.get_name(),))
 
             found = []
             mux_results = []
