@@ -122,8 +122,10 @@ class AS5600:
                     'errors': 0,
                     'position_offset': offset
                 }
-                for client in self._clients:
-                    client(msg)
+                # A client returns False once it needs no more data
+                for client in list(self._clients):
+                    if not client(msg):
+                        self._clients.remove(client)
 
         except Exception:
             logging.exception("as5600: error reading from sensor '%s'", self.name)
