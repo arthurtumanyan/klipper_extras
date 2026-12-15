@@ -101,7 +101,9 @@ class SCD30:
                         self.humidity = struct.unpack(">f", data[8:12])[0]
                         self.is_ready = True
                         if self.temp_callback is not None:
-                            self.temp_callback(eventtime, self.temp)
+                            mcu = self.i2c.get_mcu()
+                            print_time = mcu.estimated_print_time(eventtime)
+                            self.temp_callback(print_time, self.temp)
                 self.state = "request_ready"
                 return eventtime + self.report_time
 
