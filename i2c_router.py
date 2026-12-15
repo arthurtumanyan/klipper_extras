@@ -60,6 +60,8 @@ class I2CRouter:
 
         # key -> (mux_section_name, channel)
         self._map = {}
+        # map keys that matched a device
+        self._matched = set()
 
         raw_map = config.get("map", "").splitlines()
         for raw in raw_map:
@@ -77,6 +79,9 @@ class I2CRouter:
                 raise config.error("i2c_router: channel must be 0..7")
             self._map[key] = (mux_name, ch)
 
+        self._printer.register_event_handler("klippy:mcu_identify",
+                                             self._check_unmatched)
+
         gcode = self._printer.lookup_object("gcode")
         # Klipper disallows digits in extended command names -> use IIC not I2C
         gcode.register_command(
@@ -84,6 +89,18 @@ class I2CRouter:
             self.cmd_IIC_ROUTER_STATUS,
             desc="Show IIC(I2C) router mappings and mux resolution.",
         )
+
+    def _check_unmatched(self):
+        # A device created before [i2c_router] was loaded never reaches
+        # route_device(), so its map entry stays unused and the device
+        # talks to whatever channel the mux has selected.
+        unmatched = sorted(k for k in self._map if k not in self._matched)
+        if unmatched:
+            raise self._printer.config_error(
+                "i2c_router: map entries matched no I2C device: %s. Check the "
+                "names, and place [i2c_router] above the sections it routes."
+                % (", ".join(unmatched),)
+            )
 
     def _lookup_mux(self, mux_name: str):
         # Allow either "mux0" or "pca9548a mux0"
@@ -146,6 +163,7 @@ class I2CRouter:
         # 1) Exact section mapping (handles duplicates)
         if section in self._map:
             mux_name, ch = self._map[section]
+            self._matched.add(section)
             return self._wrap(mux_name, ch, dev, "section", section)
 
         # 2) Triplet mapping (when bus_name exists)
@@ -155,16 +173,19 @@ class I2CRouter:
 
             if trip_dec in self._map:
                 mux_name, ch = self._map[trip_dec]
+                self._matched.add(trip_dec)
                 return self._wrap(mux_name, ch, dev, "triplet-dec", section)
 
             if trip_hex in self._map:
                 mux_name, ch = self._map[trip_hex]
+                self._matched.add(trip_hex)
                 return self._wrap(mux_name, ch, dev, "triplet-hex", section)
 
         # 3) Name-only alias mapping (most transparent)
         alias = self._name_alias(section)
         if alias and alias in self._map:
             mux_name, ch = self._map[alias]
+            self._matched.add(alias)
             return self._wrap(mux_name, ch, dev, "alias", section)
 
         if self._strict:
