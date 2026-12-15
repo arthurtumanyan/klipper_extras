@@ -3,6 +3,8 @@
 # Sensirion SCD30 (6251021_v5) CO2, Temperature, and Humidity Sensor
 #
 # This module implements support for the SCD30 sensor over I2C.
+#
+# This file may be distributed under the terms of the GNU GPLv3 license.
 
 import logging
 import struct
