@@ -190,15 +190,30 @@ class I2CScanner:
         # addr -> pca9548a object; populated in _handle_connect
         self._pca_objects = {}
 
-        # Single I2C oid
-        self.oid = self.mcu.create_oid()
-        self.mcu.add_config_cmd("config_i2c oid=%d" % (self.oid,))
+        # A hardware bus takes a new target address with i2c_set_bus, which
+        # allocates nothing.  On a software bus the address lives in the
+        # object that i2c_set_sw_bus allocates, and the firmware never frees
+        # a replaced one, so each probe address gets its own oid, set up
+        # once at startup.  The None key is the single hardware-bus oid.
+        if self._is_sw:
+            sw_start = _cfg_int_anybase(config, "software_scan_start", 0x03)
+            sw_end = _cfg_int_anybase(config, "software_scan_end", 0x77)
+            if not 0 <= sw_start <= sw_end <= 0x7F:
+                raise config.error("software_scan_start and software_scan_end"
+                                   " must satisfy 0 <= start <= end <= 0x7f")
+            self._sw_range = (sw_start, sw_end)
+            addrs = set(range(sw_start, sw_end + 1)) | set(self.mux_addresses)
+            if self.mux_health_check:
+                addrs.add(self.mux_health_addr)
+            self._oids = {a: self.mcu.create_oid() for a in sorted(addrs)}
+        else:
+            self._oids = {None: self.mcu.create_oid()}
+        for oid in self._oids.values():
+            self.mcu.add_config_cmd("config_i2c oid=%d" % (oid,))
 
         self.cmd_queue = self.mcu.alloc_command_queue()
         self._set_bus_cmd = None
-        self._xfer_qcmd = None
-        self._sw_pulse_ticks = None
-        self._sw_rate = None
+        self._xfer_qcmds = {}
 
         self.last_found = []
         self.last_range = (0x03, 0x77)
@@ -241,34 +256,23 @@ class I2CScanner:
 
     def _build_config(self):
         if self._is_sw:
-            if self.mcu.try_lookup_command(
+            # Firmware built without software I2C lacks i2c_set_sw_bus;
+            # SCAN_IIC then refuses to run.
+            if not self.mcu.try_lookup_command(
                 "i2c_set_sw_bus oid=%c scl_pin=%u sda_pin=%u pulse_ticks=%u address=%u"
             ):
-                pulse_ticks = self.mcu.seconds_to_clock(1.0 / self.i2c_speed / 2.0)
+                return
+            pulse_ticks = self.mcu.seconds_to_clock(1.0 / self.i2c_speed / 2.0)
+            for addr, oid in self._oids.items():
                 self.mcu.add_config_cmd(
                     "i2c_set_sw_bus oid=%d scl_pin=%s sda_pin=%s pulse_ticks=%d address=%d"
-                    % (self.oid, self._scl_pin, self._sda_pin, pulse_ticks, 0)
+                    % (oid, self._scl_pin, self._sda_pin, pulse_ticks, addr)
                 )
-                self._set_bus_cmd = self.mcu.lookup_command(
-                    "i2c_set_sw_bus oid=%c scl_pin=%u sda_pin=%u pulse_ticks=%u address=%u",
-                    cq=self.cmd_queue
-                )
-                self._sw_pulse_ticks = pulse_ticks
-            else:
-                self.mcu.add_config_cmd(
-                    "i2c_set_software_bus oid=%d scl_pin=%s sda_pin=%s rate=%d address=%d"
-                    % (self.oid, self._scl_pin, self._sda_pin, self.i2c_speed, 0)
-                )
-                self._set_bus_cmd = self.mcu.lookup_command(
-                    "i2c_set_software_bus oid=%c scl_pin=%u sda_pin=%u rate=%u address=%u",
-                    cq=self.cmd_queue
-                )
-                self._sw_rate = self.i2c_speed
         else:
             self._bus_id = bus.resolve_bus_name(self.mcu, "i2c_bus", self._bus_name)
             self.mcu.add_config_cmd(
                 "i2c_set_bus oid=%d i2c_bus=%s rate=%d address=%d"
-                % (self.oid, self._bus_id, self.i2c_speed, 0)
+                % (self._oids[None], self._bus_id, self.i2c_speed, 0)
             )
             self._set_bus_cmd = self.mcu.lookup_command(
                 "i2c_set_bus oid=%c i2c_bus=%u rate=%u address=%u",
@@ -278,28 +282,24 @@ class I2CScanner:
         # Probing needs i2c_transfer, which reports a NACK as a status.
         # Older firmware (i2c_write/i2c_read only) cannot report one.
         if self.mcu.try_lookup_command("i2c_transfer oid=%c write=%*s read_len=%u"):
-            self._xfer_qcmd = self.mcu.lookup_query_command(
-                "i2c_transfer oid=%c write=%*s read_len=%u",
-                "i2c_response oid=%c i2c_bus_status=%c response=%*s",
-                oid=self.oid, cq=self.cmd_queue
-            )
-
-    def _set_addr(self, addr):
-        addr &= 0x7F
-        if self._is_sw:
-            if self._sw_pulse_ticks is not None:
-                self._set_bus_cmd.send([self.oid, self._scl_pin, self._sda_pin,
-                                        self._sw_pulse_ticks, addr])
-            else:
-                self._set_bus_cmd.send([self.oid, self._scl_pin, self._sda_pin,
-                                        self._sw_rate, addr])
-        else:
-            self._set_bus_cmd.send([self.oid, self._bus_id, self.i2c_speed, addr])
+            for key, oid in self._oids.items():
+                self._xfer_qcmds[key] = self.mcu.lookup_query_command(
+                    "i2c_transfer oid=%c write=%*s read_len=%u",
+                    "i2c_response oid=%c i2c_bus_status=%c response=%*s",
+                    oid=oid, cq=self.cmd_queue
+                )
 
     def _xfer(self, addr, write_bytes, read_len):
-        self._set_addr(addr)
+        addr &= 0x7F
+        if self._is_sw:
+            oid = self._oids[addr]
+            qcmd = self._xfer_qcmds[addr]
+        else:
+            oid = self._oids[None]
+            qcmd = self._xfer_qcmds[None]
+            self._set_bus_cmd.send([oid, self._bus_id, self.i2c_speed, addr])
         try:
-            params = self._xfer_qcmd.send([self.oid, write_bytes, read_len], retry=False)
+            params = qcmd.send([oid, write_bytes, read_len], retry=False)
             status = params.get("i2c_bus_status", "UNKNOWN")
             resp = params.get("response", b"")
             return (status == "SUCCESS"), status, resp
@@ -460,8 +460,9 @@ class I2CScanner:
                                  % (self.scan_min_interval_s - (now - self._last_scan_time),))
             self._last_scan_time = now
 
-            start = _parse_int(gcmd, "START", default=0x03, minval=0, maxval=127)
-            end = _parse_int(gcmd, "END", default=0x77, minval=0, maxval=127)
+            def_start, def_end = self._sw_range if self._is_sw else (0x03, 0x77)
+            start = _parse_int(gcmd, "START", default=def_start, minval=0, maxval=127)
+            end = _parse_int(gcmd, "END", default=def_end, minval=0, maxval=127)
             if end < start:
                 raise gcmd.error("END must be >= START")
             read_len = _parse_int(gcmd, "READ_LEN", default=0, minval=0, maxval=32)
@@ -486,10 +487,20 @@ class I2CScanner:
                 if chans is not None:
                     mux_channels = chans
 
-            if self._xfer_qcmd is None:
+            if not self._xfer_qcmds:
                 raise gcmd.error("SCAN_IIC requires MCU firmware with the i2c_transfer"
-                                 " command; update the firmware on '%s'"
-                                 % (self.mcu.get_name(),))
+                                 " command%s; update the firmware on '%s'"
+                                 % (" and software I2C" if self._is_sw else "",
+                                    self.mcu.get_name()))
+            if self._is_sw:
+                sw_start, sw_end = self._sw_range
+                if start < sw_start or end > sw_end:
+                    raise gcmd.error("On a software bus START and END must be within"
+                                     " software_scan_start..software_scan_end"
+                                     " (0x%02X..0x%02X)" % (sw_start, sw_end))
+                if mux_addr_forced is not None and mux_addr_forced not in self._oids:
+                    raise gcmd.error("MUX_ADDR 0x%02X is not set up on this software"
+                                     " bus; add it to mux_addresses" % (mux_addr_forced,))
 
             found = []
             mux_results = []
