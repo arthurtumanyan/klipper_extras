@@ -44,6 +44,8 @@ class AS5600:
         self.report_time = config.getfloat("report_time", 0.1, minval=0.01)
 
         self.raw_angle = 0
+        # Continuous angle (16-bit units) passed to clients
+        self._last_angle = 0
         self.angle_deg = 0.0
         self.status = 0
         self._clients = []
@@ -104,8 +106,12 @@ class AS5600:
                 
                 # AS5600 is 12-bit (0-4095). Klipper AngleCalibration expects 16-bit angles.
                 # Shift by 4 to map 0x0FFF to 0xFFF0.
-                klipper_angle = self.raw_angle << 4
-                samples = [(print_time, klipper_angle)]
+                # Angle clients expect a continuous angle that keeps counting
+                # past a full turn, as upstream angle.py produces.
+                angle_diff = ((self.raw_angle << 4) - self._last_angle) & 0xffff
+                angle_diff -= (angle_diff & 0x8000) << 1
+                self._last_angle += angle_diff
+                samples = [(print_time, self._last_angle)]
                 
                 offset = None
                 if self.calibration is not None:
