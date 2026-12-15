@@ -101,6 +101,12 @@ class SCD30:
                         self.humidity = struct.unpack(">f", data[8:12])[0]
                         self.is_ready = True
                         if self.temp_callback is not None:
+                            if not self.min_temp <= self.temp <= self.max_temp:
+                                self.printer.invoke_shutdown(
+                                    "SCD30 temperature %.1f outside range of"
+                                    " %.1f:%.1f" % (self.temp, self.min_temp,
+                                                    self.max_temp))
+                                return self.reactor.NEVER
                             mcu = self.i2c.get_mcu()
                             print_time = mcu.estimated_print_time(eventtime)
                             self.temp_callback(print_time, self.temp)
