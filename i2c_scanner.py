@@ -8,6 +8,7 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
+import contextlib
 import logging
 import mcu
 from . import bus
@@ -464,10 +465,10 @@ class I2CScanner:
             if mux_results["error"] is not None:
                 break
 
-        # Ensure mux disabled at end (best effort, no lock needed)
-        self._mux_write_state(mux_addr, 0x00)
-        if pca is not None:
-            pca._selected = None
+        # Ensure mux disabled at end (best effort).  Hold the lock so a
+        # sensor transfer in progress keeps its channel.
+        with lock_ctx:
+            self._mux_disable(mux_addr, pca)
         return mux_results
 
     def cmd_SCAN_IIC(self, gcmd):
@@ -515,24 +516,26 @@ class I2CScanner:
             # --- Deselect all known mux channels before the base scan ---
             # If a sensor read left the mux pointing at a channel (e.g. ch=7
             # for SCD30), the base scan would erroneously find behind-mux
-            # devices.  Deselecting here (while holding each pca lock in turn)
-            # gives a clean slate.
-            if mux_enable:
-                for mux_addr_pre in self.mux_addresses:
-                    pca_pre = self._pca_objects.get(mux_addr_pre & 0x7F)
-                    lock_pre = pca_pre._lock if pca_pre is not None else _NULL_CTX
-                    with lock_pre:
+            # devices.  Deselecting gives a clean slate; the pca locks stay
+            # held through the base scan so a sensor cannot select a channel
+            # again while it runs.
+            with contextlib.ExitStack() as held_locks:
+                if mux_enable:
+                    for mux_addr_pre in self.mux_addresses:
+                        pca_pre = self._pca_objects.get(mux_addr_pre & 0x7F)
+                        if pca_pre is not None:
+                            held_locks.enter_context(pca_pre._lock)
                         self._mux_disable(mux_addr_pre, pca_pre)
-                self._sleep(self.mux_post_disable_s)
+                    self._sleep(self.mux_post_disable_s)
 
-            # --- Base scan (unless mux_only) ---
-            if not mux_only:
-                for addr in range(start, end + 1):
-                    ok, st = self._probe(addr, write_bytes, read_len)
-                    if ok:
-                        found.append(addr)
-                    elif self._is_fatal_status(st):
-                        raise gcmd.error("I2C transport error during base scan: %s" % (st,))
+                # --- Base scan (unless mux_only) ---
+                if not mux_only:
+                    for addr in range(start, end + 1):
+                        ok, st = self._probe(addr, write_bytes, read_len)
+                        if ok:
+                            found.append(addr)
+                        elif self._is_fatal_status(st):
+                            raise gcmd.error("I2C transport error during base scan: %s" % (st,))
 
             # --- Mux scan ---
             if mux_enable:
